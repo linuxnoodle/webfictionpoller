@@ -114,6 +114,36 @@ gets. FlareSolverr runs a browser; the server never gives it more than one
 request at a time, and on a host of a few GB the container should have a
 memory limit of its own.
 
+## Notifications (Matrix)
+
+The server can post into a Matrix room — the protocol Conduit on
+`http://192.168.2.25:6167` and every other homeserver speaks — when new
+chapters arrive and when a source keeps failing. Off entirely until
+`notify.enabled` and a complete destination are set; the access token
+belongs in the environment, never in a file that gets committed:
+
+```toml
+# webfictionpoller.toml
+[notify]
+enabled = true
+matrix_url = "http://192.168.2.25:6167"   # homeserver root, no trailing slash
+matrix_room = "!roomid:example.org"
+# batch_window_secs = 30                  # arrivals batched per window (default 30)
+# failure_quiet_secs = 600                # one failure message per source per window
+```
+
+```bash
+export WFP_NOTIFY__MATRIX_TOKEN="syt_…"   # or the whole destination via env
+```
+
+`WFP_NOTIFY__MATRIX_URL`, `WFP_NOTIFY__MATRIX_ROOM` and
+`WFP_NOTIFY__MATRIX_TOKEN` are the environment forms. A catch-up import
+that discovers hundreds of chapters is one batched message, not hundreds;
+a failing source is announced at most once per `failure_quiet_secs`.
+Notification failures never block polling: every send is timeouted and
+logged, and the dispatcher dies quietly when the room or network goes
+away, resuming nothing — the next event triggers the next message.
+
 Everything else (poll workers, cadences, atsu.moe, housekeeping, log format)
 is documented by the structs in `crates/wf-app/src/config.rs` — the code is
 the authority.

@@ -40,6 +40,8 @@ pub struct Config {
     pub search: Search,
     /// atsu.moe account sync.
     pub atsu: Atsu,
+    /// Outbound notifications (Matrix room dispatch).
+    pub notify: Notify,
     /// Housekeeping the app schedules itself.
     pub maintenance: Maintenance,
     /// Logging.
@@ -160,6 +162,29 @@ pub struct Atsu {
     pub direction: String,
     /// The unofficial path's progress write-back. Off.
     pub write_back: bool,
+}
+
+/// Outbound notifications. Nothing is on until `enabled` and a complete
+/// Matrix destination are configured; the token belongs in the environment
+/// (`WFP_NOTIFY__MATRIX_TOKEN`), never in a file that gets committed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct Notify {
+    /// Whether the notification dispatcher runs at all.
+    pub enabled: bool,
+    /// The Matrix homeserver's client API root, e.g.
+    /// `http://192.168.2.25:6167` (Conduit). Empty disables.
+    pub matrix_url: String,
+    /// The room to post into, `!…:example.org`. Empty disables.
+    pub matrix_room: String,
+    /// The access token of an account that may post into `matrix_room`.
+    /// Empty disables. Set it through the environment.
+    pub matrix_token: String,
+    /// The arrival batch window in seconds; zero uses the default (30).
+    pub batch_window_secs: u64,
+    /// The per-source failure quiet window in seconds; zero uses the
+    /// default (600).
+    pub failure_quiet_secs: u64,
 }
 
 /// Housekeeping the app schedules itself.
@@ -695,6 +720,7 @@ mod tests {
             jail.set_env("WFP_SERVER__ADDR", "127.0.0.1:4300");
             jail.set_env("WFP_SERVER__COOKIE_SECURE", "never");
             jail.set_env("WFP_SYNC__WORKERS", "3");
+            jail.set_env("WFP_NOTIFY__MATRIX_TOKEN", "syt_token_from_env");
             let figment = base()
                 .merge(Toml::string(
                     "[server]\npublic_url = \"https://wfp.example.org/\"\n[search]\ndisabled = \
@@ -709,6 +735,8 @@ mod tests {
         assert_eq!(config.server.cookie_secure, CookieSecure::Never);
         assert_eq!(config.sync.workers, 3);
         assert_eq!(config.search.disabled, vec!["ao3".to_owned()]);
+        assert_eq!(config.notify.matrix_token, "syt_token_from_env");
+        assert!(!config.notify.enabled, "nothing on by default");
         assert_eq!(
             config.public_url().unwrap().as_deref(),
             Some("https://wfp.example.org")

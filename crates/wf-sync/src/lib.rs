@@ -34,6 +34,7 @@
 //! - [`cover`] — cover fetching.
 //! - [`gc`] — event/blob housekeeping.
 //! - [`bus`] — the event bus.
+//! - [`notify`] — outbound Matrix room notifications (arrivals, failures).
 //!
 //! ```no_run
 //! # use std::sync::Arc;
@@ -69,6 +70,7 @@ mod cover;
 mod gc;
 mod handler;
 mod health;
+mod notify;
 mod poll;
 mod runner;
 mod scheduler;
@@ -87,6 +89,7 @@ pub use health::{
     BURST_MS, JITTER_SPREAD, PollCadence, apply_jitter, dormant_factor, failure_factor, health_of,
     jitter_fraction, next_poll_after_error, next_poll_after_ok, poll_interval, status_factor,
 };
+pub use notify::{NotifyConfig, run_dispatcher as run_notify_dispatcher};
 pub use scheduler::{poll_full_key, poll_key, spread_fraction, spread_offset};
 pub use sync::{StoreCredentialsSource, Sync, SyncBuilder};
 
