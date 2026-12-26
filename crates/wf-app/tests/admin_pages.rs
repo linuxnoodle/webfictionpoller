@@ -853,3 +853,74 @@ async fn the_jobs_and_accounts_pages_name_routes_that_answer() {
     }
     app.store.close().await;
 }
+
+/// Works that are not polled — published books, manually imported EPUBs
+/// (the reading-tracker import posts sources with `enabled: false`) — must
+/// stay out of the admin attention list and out of the poll sweep, however
+/// their one source's health fields look.
+#[tokio::test]
+async fn a_static_work_is_never_attention() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, cookie) = owners_browser(dir.path()).await;
+    let (status, _, page) = send(&app, page("/admin", &cookie)).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let csrf = csrf_of(&page);
+
+    // The reading-tracker literature import shape: one work, one disabled
+    // source on a provider this instance has no engine for, zero chapters.
+    let backup = serde_json::json!({
+        "version": 2,
+        "exported_at": Timestamp::now().as_micros(),
+        "works": [{
+            "title": "For Whom the Bell Tolls",
+            "author": "Ernest Hemingway",
+            "description": "Novel",
+            "kind": "text",
+            "publish_status": "completed",
+            "legacy": null,
+            "sources": [{
+                "provider": "goodreads",
+                "ext_id": "46170",
+                "url": "https://www.goodreads.com/book/show/46170",
+                "is_primary": true,
+                "enabled": false,
+                "priority": 100
+            }],
+            "library": {
+                "status": "reading",
+                "rating": -1.0,
+                "notes": "Format: Novel",
+                "archive_policy": "none",
+                "pinned": false
+            },
+            "chapters": []
+        }],
+        "settings": []
+    });
+    let (status, _, body) = send(
+        &app,
+        post_json_as(
+            "/api/v2/import/backup",
+            &cookie,
+            Some(&csrf),
+            &backup.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A stale failing health row on the disabled source changes nothing.
+    let far_future = Timestamp::now().plus(std::time::Duration::from_hours(24));
+    let sweep = app.store.sources().due(far_future, 1_000).await.unwrap();
+    assert!(sweep.is_empty(), "nothing disabled is ever due: {sweep:?}");
+
+    let (status, _, body) = send(&app, get_json_as("/admin/data/engines", &cookie)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let engines: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let attention = engines["attention"].as_array().unwrap();
+    assert!(
+        attention.is_empty(),
+        "a non-polled work is not attention: {body}"
+    );
+    app.store.close().await;
+}
