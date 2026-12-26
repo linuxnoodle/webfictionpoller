@@ -628,6 +628,9 @@
   @media (width < 64rem) {
     .btn--sm {
       min-height: 44px;
+      /* Small controls must stay a 44px target on the phone, wide as
+       * well as tall (44px tap targets, PRODUCT.md). */
+      min-width: 44px;
     }
   }
 
