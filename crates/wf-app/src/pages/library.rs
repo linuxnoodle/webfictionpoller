@@ -282,7 +282,7 @@ fn serial_of(
     let resume_chapter_href = item
         .current_chapter_id
         .filter(|_| resume)
-        .map(|id| format!("{}{}", reader_base(item.kind), id.0));
+        .map(|id| format!("{}/{}", reader_base(item.kind), id.0));
     LibrarySerial {
         id: format!("w{}", item.work_id.0),
         title: item.title.clone(),
