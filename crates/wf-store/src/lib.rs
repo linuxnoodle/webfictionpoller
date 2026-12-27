@@ -248,6 +248,36 @@ impl Store {
         }
     }
 
+    /// The database's size on disk in bytes: the SQLite file plus its WAL
+    /// and journal when they exist; `pg_database_size(current_database())`
+    /// on Postgres. `None` when the size cannot be read — the admin page
+    /// shows a dash for that, not an error.
+    pub async fn disk_usage(&self) -> Result<Option<u64>> {
+        match self {
+            Store::Sqlite(pool) => {
+                let options = pool.connect_options();
+                let path = options.get_filename().to_path_buf();
+                let mut total = 0u64;
+                for suffix in ["", "-wal", "-shm", "-journal"] {
+                    let mut name = path.clone().into_os_string();
+                    name.push(suffix);
+                    let Ok(meta) = std::fs::metadata(std::path::PathBuf::from(name)) else {
+                        continue;
+                    };
+                    total += meta.len();
+                }
+                Ok((total > 0).then_some(total))
+            }
+            Store::Postgres(pool) => {
+                let row: (i64,) = sqlx::query_as("SELECT pg_database_size(current_database())")
+                    .fetch_one(pool)
+                    .await
+                    .map_err(crate::support::sql_err)?;
+                Ok(u64::try_from(row.0.max(0)).ok())
+            }
+        }
+    }
+
     /// Closes the underlying pool.
     pub async fn close(&self) {
         match self {

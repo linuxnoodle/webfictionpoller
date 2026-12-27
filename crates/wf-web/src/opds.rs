@@ -21,7 +21,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -44,6 +44,17 @@ const EPUB_TYPE: &str = "application/epub+zip";
 const CBZ_TYPE: &str = "application/x-cbz";
 /// OPDS catalog type.
 const OPDS_NAV: &str = "application/atom+xml;profile=opds-catalog;kind=navigation";
+
+/// Entries per OPDS acquisition-feed page when `?page=` is used.
+const OPDS_PAGE_SIZE: usize = 100;
+
+/// The `?page=` query of the paginated acquisition feeds.
+#[derive(Debug, Default, serde::Deserialize)]
+struct PageQuery {
+    /// Zero-based page index; 0 is the whole unpaginated feed.
+    #[serde(default)]
+    page: u32,
+}
 /// OPDS acquisition type.
 const OPDS_ACQ: &str = "application/atom+xml;profile=opds-catalog;kind=acquisition";
 
@@ -189,6 +200,7 @@ struct NavEntry {
 async fn status_feed(
     State(state): State<Arc<WebState>>,
     Path(status): Path<String>,
+    Query(page): Query<PageQuery>,
 ) -> Result<Response, ApiError> {
     let parsed = match status.as_str() {
         "reading" => wf_store::LibraryStatus::Reading,
@@ -219,6 +231,7 @@ async fn status_feed(
         &status_title(&status),
         &format!("/opds/status/{}", status.as_str()),
         &filtered,
+        page.page,
     )
     .map_err(ApiError::from)?;
     Ok(xml_response(xml))
@@ -240,6 +253,7 @@ fn status_title(status: &str) -> String {
 async fn kind_feed(
     State(state): State<Arc<WebState>>,
     Path(kind): Path<String>,
+    Query(page): Query<PageQuery>,
 ) -> Result<Response, ApiError> {
     let parsed = match kind.as_str() {
         "text" => Kind::Text,
@@ -267,6 +281,7 @@ async fn kind_feed(
         title,
         &format!("/opds/kind/{}", kind.as_str()),
         &filtered,
+        page.page,
     )
     .map_err(ApiError::from)?;
     Ok(xml_response(xml))
@@ -286,6 +301,7 @@ async fn work_feed(
         &item.work.title,
         &format!("/opds/work/{id}"),
         &single,
+        0,
     )
     .map_err(ApiError::from)?;
     Ok(xml_response(xml))
@@ -297,7 +313,23 @@ fn acquisition_feed(
     title: &str,
     self_href: &str,
     items: &[&crate::api::v1::LegacySeries],
+    page: u32,
 ) -> CoreResult<Vec<u8>> {
+    // OPDS 1.2 pagination: the feed is sliced, and the numbers a reader
+    // needs (items per page, total, the next page) ride the feed itself.
+    // Page 0 stays the whole historical feed for clients that never ask.
+    let slice: &[&crate::api::v1::LegacySeries] = if page == 0 {
+        items
+    } else {
+        let start = usize::try_from(page).unwrap_or(usize::MAX) * OPDS_PAGE_SIZE;
+        items.get(start..).unwrap_or(&[])
+    };
+    let slice = if page == 0 {
+        slice
+    } else {
+        slice.get(..OPDS_PAGE_SIZE).unwrap_or(slice)
+    };
+    let paginated = page > 0 || items.len() > OPDS_PAGE_SIZE;
     let updated = items
         .iter()
         .filter_map(|item| entry_updated(item))
@@ -337,8 +369,41 @@ fn acquisition_feed(
             .create_element("link")
             .with_attributes([("rel", "start"), ("href", "/opds"), ("type", OPDS_NAV)])
             .write_empty()?;
-        for item in items {
+        for item in slice {
             write_work_entry(writer, item)?;
+        }
+        if paginated {
+            writer
+                .create_element("opds:totalResults")
+                .write_text_content(BytesText::new(&items.len().to_string()))?;
+            writer
+                .create_element("opds:itemsPerPage")
+                .write_text_content(BytesText::new(&OPDS_PAGE_SIZE.to_string()))?;
+            writer
+                .create_element("opds:startIndex")
+                .write_text_content(BytesText::new(
+                    &((page as usize) * OPDS_PAGE_SIZE).to_string(),
+                ))?;
+            if ((page as usize) + 1) * OPDS_PAGE_SIZE < items.len() {
+                writer
+                    .create_element("link")
+                    .with_attributes([
+                        ("rel", "next"),
+                        ("href", &format!("{self_href}?page={}", page + 1)),
+                        ("type", OPDS_ACQ),
+                    ])
+                    .write_empty()?;
+            }
+            if page > 1 {
+                writer
+                    .create_element("link")
+                    .with_attributes([
+                        ("rel", "previous"),
+                        ("href", &format!("{self_href}?page={}", page - 1)),
+                        ("type", OPDS_ACQ),
+                    ])
+                    .write_empty()?;
+            }
         }
         Ok(())
     })

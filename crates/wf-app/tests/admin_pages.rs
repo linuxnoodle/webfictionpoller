@@ -387,8 +387,10 @@ async fn every_section_serves_signed_in_and_names_itself() {
             }
         }
     }
-    // The storage figures arrive: the count is started by the first view and
-    // finishes behind it.
+    // The storage figures arrive: the island's own fetch starts the count
+    // and it finishes behind the page.
+    let (status, _, _) = send(&app, get_json_as("/admin/data/storage", &cookie)).await;
+    assert_eq!(status, StatusCode::OK);
     let mut counted = String::new();
     for _ in 0..100 {
         let (status, _, page_html) = send(&app, page("/admin/storage", &cookie)).await;
@@ -421,7 +423,6 @@ async fn the_sections_show_what_the_store_counts() {
     drop(headers);
 
     let _source = seed(&app, 3, 1, true).await;
-
     // The storage data endpoint answers real figures: one work, three
     // chapters, one with a local copy; the count runs off the request path,
     // so the first answer may still be counting and the next one knows.
@@ -851,5 +852,235 @@ async fn the_jobs_and_accounts_pages_name_routes_that_answer() {
             assert!(page_html.contains(marker), "{path} does not carry {marker}");
         }
     }
+    app.store.close().await;
+}
+
+/// Works that are not polled — published books, manually imported EPUBs
+/// (the reading-tracker import posts sources with `enabled: false`) — must
+/// stay out of the admin attention list and out of the poll sweep, however
+/// their one source's health fields look.
+#[tokio::test]
+async fn a_static_work_is_never_attention() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, cookie) = owners_browser(dir.path()).await;
+    let (status, _, page) = send(&app, page("/admin", &cookie)).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let csrf = csrf_of(&page);
+
+    // The reading-tracker literature import shape: one work, one disabled
+    // source on a provider this instance has no engine for, zero chapters.
+    let backup = serde_json::json!({
+        "version": 2,
+        "exported_at": Timestamp::now().as_micros(),
+        "works": [{
+            "title": "For Whom the Bell Tolls",
+            "author": "Ernest Hemingway",
+            "description": "Novel",
+            "kind": "text",
+            "publish_status": "completed",
+            "legacy": null,
+            "sources": [{
+                "provider": "goodreads",
+                "ext_id": "46170",
+                "url": "https://www.goodreads.com/book/show/46170",
+                "is_primary": true,
+                "enabled": false,
+                "priority": 100
+            }],
+            "library": {
+                "status": "reading",
+                "rating": -1.0,
+                "notes": "Format: Novel",
+                "archive_policy": "none",
+                "pinned": false
+            },
+            "chapters": []
+        }],
+        "settings": []
+    });
+    let (status, _, body) = send(
+        &app,
+        post_json_as(
+            "/api/v2/import/backup",
+            &cookie,
+            Some(&csrf),
+            &backup.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A stale failing health row on the disabled source changes nothing.
+    let far_future = Timestamp::now().plus(std::time::Duration::from_hours(24));
+    let sweep = app.store.sources().due(far_future, 1_000).await.unwrap();
+    assert!(sweep.is_empty(), "nothing disabled is ever due: {sweep:?}");
+
+    let (status, _, body) = send(&app, get_json_as("/admin/data/engines", &cookie)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let engines: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let attention = engines["attention"].as_array().unwrap();
+    assert!(
+        attention.is_empty(),
+        "a non-polled work is not attention: {body}"
+    );
+    app.store.close().await;
+}
+
+/// The storage section carries the ops figures: the fetch pipeline's 304
+/// share once anything has been fetched, and the database's size on disk.
+#[tokio::test]
+async fn storage_carries_ops_figures() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, cookie) = owners_browser(dir.path()).await;
+
+    let (status, _, body) = send(&app, get_json_as("/admin/data/storage", &cookie)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let labels: Vec<&str> = data["figures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["label"].as_str())
+        .collect();
+    assert!(
+        labels.contains(&"Database size"),
+        "database size is a figure: {body}"
+    );
+    assert!(
+        !labels.contains(&"304 share of fetches"),
+        "no fetches yet, no ratio: {body}"
+    );
+    app.store.close().await;
+}
+
+/// An owner with a session cookie and the CSRF token of a signed-in page.
+async fn csrf_owner(dir: &std::path::Path) -> (App, String, String) {
+    let (app, cookie) = owners_browser(dir).await;
+    let (status, _, page_html) = send(&app, page("/admin", &cookie)).await;
+    assert_eq!(status, StatusCode::OK, "{page_html}");
+    (app, cookie, csrf_of(&page_html))
+}
+
+/// `POST /api/v2/admin/jobs/retry-dead` brings every dead job back at once
+/// and reports the count; a queue with no dead letters reports zero.
+#[tokio::test]
+async fn bulk_retry_brings_dead_jobs_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, cookie, csrf) = csrf_owner(dir.path()).await;
+    let store = &app.store;
+    let now = Timestamp::now();
+    // Two dead jobs, one waiting: only the dead ones come back.
+    let dead = wf_store::NewJob {
+        kind: "poll_source".into(),
+        dedupe_key: Some("dead-1".into()),
+        payload: serde_json::json!({ "source_id": 1 }),
+        run_at: now,
+        priority: 0,
+        max_attempts: 3,
+    };
+    let first = store.jobs().enqueue_new(&dead, now).await.unwrap().unwrap();
+    store.jobs().claim("worker", now).await.unwrap();
+    store
+        .jobs()
+        .give_up(first, "the site is gone", now)
+        .await
+        .unwrap();
+    let dead2 = wf_store::NewJob {
+        kind: "poll_source".into(),
+        dedupe_key: Some("dead-2".into()),
+        payload: serde_json::json!({ "source_id": 2 }),
+        run_at: now,
+        priority: 0,
+        max_attempts: 3,
+    };
+    let second = store
+        .jobs()
+        .enqueue_new(&dead2, now)
+        .await
+        .unwrap()
+        .unwrap();
+    store.jobs().claim("worker", now).await.unwrap();
+    store
+        .jobs()
+        .give_up(second, "also gone", now)
+        .await
+        .unwrap();
+    let waiting = wf_store::NewJob {
+        kind: "poll_source".into(),
+        dedupe_key: Some("waiting-1".into()),
+        payload: serde_json::json!({ "source_id": 3 }),
+        run_at: Timestamp::now().plus(std::time::Duration::from_hours(1)),
+        priority: 0,
+        max_attempts: 3,
+    };
+    store
+        .jobs()
+        .enqueue_new(&waiting, now)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (status, _, body) = send(
+        &app,
+        post_json_as("/api/v2/admin/jobs/retry-dead", &cookie, Some(&csrf), "{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(data["retried"], serde_json::json!(2), "{body}");
+
+    // Running it again says zero: nothing is dead any more.
+    let (status, _, body) = send(
+        &app,
+        post_json_as("/api/v2/admin/jobs/retry-dead", &cookie, Some(&csrf), "{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(data["retried"], serde_json::json!(0), "{body}");
+    app.store.close().await;
+}
+
+/// `POST /api/v2/inbox/read-all` marks every unread arrival of tracked
+/// works read, and leaves dropped works alone.
+#[tokio::test]
+async fn bulk_read_all_marks_inbox_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, cookie, csrf) = csrf_owner(dir.path()).await;
+    let store = &app.store;
+    // One tracked work with three unread arrivals.
+    let _source = seed(&app, 3, 0, false).await;
+
+    // Everything the inbox shows is now unread.
+    let inbox = store
+        .inbox()
+        .page(&wf_store::InboxQuery {
+            unread_only: true,
+            limit: 100,
+            ..wf_store::InboxQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(inbox.len(), 3, "{inbox:?}");
+
+    let (status, _, body) = send(
+        &app,
+        post_json_as("/api/v2/inbox/read-all", &cookie, Some(&csrf), "{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(data["marked"], serde_json::json!(3), "{body}");
+
+    let inbox = store
+        .inbox()
+        .page(&wf_store::InboxQuery {
+            unread_only: true,
+            limit: 100,
+            ..wf_store::InboxQuery::default()
+        })
+        .await
+        .unwrap();
+    assert!(inbox.is_empty(), "the inbox is empty after read-all");
     app.store.close().await;
 }

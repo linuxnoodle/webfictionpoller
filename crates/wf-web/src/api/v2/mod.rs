@@ -84,6 +84,10 @@ fn json_routes(state: &Arc<WebState>) -> Router<Arc<WebState>> {
         .route("/poll", axum::routing::post(track::poll_all))
         .route("/jobs/{id}", axum::routing::get(track::job))
         .route(
+            "/search/chapters",
+            axum::routing::get(chapters::search_chapters),
+        )
+        .route(
             "/works/{id}",
             axum::routing::get(works::aggregate).delete(track::remove),
         )
@@ -121,6 +125,7 @@ fn json_routes(state: &Arc<WebState>) -> Router<Arc<WebState>> {
             axum::routing::post(works::read_through),
         )
         .route("/inbox", axum::routing::get(library::inbox))
+        .route("/inbox/read-all", axum::routing::post(library::read_all))
         .route("/chapters/{id}", axum::routing::get(chapters::get))
         .route(
             "/chapters/{id}/content",
@@ -175,6 +180,10 @@ fn json_routes(state: &Arc<WebState>) -> Router<Arc<WebState>> {
         )
         .route("/admin/engines", axum::routing::get(admin::engines))
         .route("/admin/jobs", axum::routing::get(admin::jobs))
+        .route(
+            "/admin/jobs/retry-dead",
+            axum::routing::post(admin::retry_dead_jobs),
+        )
         .route(
             "/admin/jobs/{id}/retry",
             axum::routing::post(admin::retry_job),

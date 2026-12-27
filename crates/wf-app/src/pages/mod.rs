@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use axum::Router;
 
+use wf_http::Pipeline;
 use wf_sync::Sync;
 use wf_web::WebState;
 
@@ -46,6 +47,8 @@ pub struct Pages {
     /// Provider credentials with the vault that seals passwords; the admin
     /// page writes through it and never through the store alone.
     pub credentials: Arc<VaultCredentials>,
+    /// The outbound fetch pipeline, for the ops figures (304 share).
+    pub pipeline: Arc<Pipeline>,
 }
 
 impl std::fmt::Debug for Pages {

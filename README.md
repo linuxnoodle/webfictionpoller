@@ -114,6 +114,61 @@ gets. FlareSolverr runs a browser; the server never gives it more than one
 request at a time, and on a host of a few GB the container should have a
 memory limit of its own.
 
+## Backup and restore
+
+`scripts/backup_sqlite.py` checkpoints the WAL, copies the database (and
+`secret.key`) into a dated directory, and proves the copy with
+`PRAGMA integrity_check`. It refuses to run without the key: a backup
+without `secret.key` restores nothing.
+
+```bash
+python3 scripts/backup_sqlite.py --db data/wfp.db --key data/secret.key --out /backups/wfp
+python3 scripts/backup_sqlite.py --verify-only /backups/wfp/20261227-0415   # re-verify a copy
+```
+
+For LXC 110 (or any host), a nightly cron on the app user:
+
+```
+15 4 * * * wfp python3 /opt/webfictionpoller/scripts/backup_sqlite.py \
+    --db /data/wfp.db --key /data/secret.key --out /backups/wfp
+```
+
+Restore: stop the app, copy `wfp.db` (and `secret.key`, if the key is not
+already on the target volume) back into the data directory, start the
+app, then run the binary's own check (`webfictionpoller check --wait 1`)
+and `--verify-only` against the restored copy. Losing `secret.key` loses
+every sealed provider password and cookie, whatever the database says.
+
+## Notifications (Matrix)
+
+The server can post into a Matrix room — the protocol Conduit on
+`http://192.168.2.25:6167` and every other homeserver speaks — when new
+chapters arrive and when a source keeps failing. Off entirely until
+`notify.enabled` and a complete destination are set; the access token
+belongs in the environment, never in a file that gets committed:
+
+```toml
+# webfictionpoller.toml
+[notify]
+enabled = true
+matrix_url = "http://192.168.2.25:6167"   # homeserver root, no trailing slash
+matrix_room = "!roomid:example.org"
+# batch_window_secs = 30                  # arrivals batched per window (default 30)
+# failure_quiet_secs = 600                # one failure message per source per window
+```
+
+```bash
+export WFP_NOTIFY__MATRIX_TOKEN="syt_…"   # or the whole destination via env
+```
+
+`WFP_NOTIFY__MATRIX_URL`, `WFP_NOTIFY__MATRIX_ROOM` and
+`WFP_NOTIFY__MATRIX_TOKEN` are the environment forms. A catch-up import
+that discovers hundreds of chapters is one batched message, not hundreds;
+a failing source is announced at most once per `failure_quiet_secs`.
+Notification failures never block polling: every send is timeouted and
+logged, and the dispatcher dies quietly when the room or network goes
+away, resuming nothing — the next event triggers the next message.
+
 Everything else (poll workers, cadences, atsu.moe, housekeeping, log format)
 is documented by the structs in `crates/wf-app/src/config.rs` — the code is
 the authority.
@@ -128,7 +183,14 @@ Clients written against the Go app keep working:
   `/openapi.json`. Bearer tokens (`wfp_…`) authenticate; issue one at
   `/api/v1/tokens` or through the Tokens page.
 - **OPDS 1.2** — `/opds` (Basic or bearer auth), with EPUB and CBZ
-  acquisition.
+  acquisition. Acquisition feeds accept `?page=N` (0-based, 100 entries
+  per page; page 0 remains the whole feed) with `opds:totalResults`,
+  `opds:itemsPerPage` and `rel=next`/`rel=previous` links.
+- **Chapter-body search** — `GET /api/v2/search/chapters?q=…` (bearer or
+  session), full-text over the visible text of stored chapter content
+  with `<b>`-marked snippets. SQLite deployments index every stored
+  chapter automatically; Postgres deployments answer with work
+  title/author matches instead (`"fallback": "title"`).
 - **OPML** — import/export on `/api/v2` alongside a versioned JSON backup.
 - **Ops** — `/healthz`, `/readyz`, `/metrics`.
 

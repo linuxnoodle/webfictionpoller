@@ -816,3 +816,121 @@ async fn admin_settings_engines_and_users() {
     assert_eq!(body["total"], json!(1));
     assert_eq!(body["users"][0]["username"], json!("owner"));
 }
+
+/// Chapter-body full-text search: content pushed through the cache (or
+/// fetched by the pipeline) becomes findable by any word in the body, with
+/// a marked-up snippet naming the work and the chapter.
+/// Pushes sanitised-looking HTML into one chapter's offline cache.
+async fn push(
+    app: &TestApp,
+    session: &[(&'static str, String)],
+    chapter_id: i64,
+    html: &str,
+) -> axum::response::Response {
+    app.request_json(
+        "POST",
+        &format!("/api/v2/chapters/{chapter_id}/cache"),
+        json!({ "html": html }),
+        session,
+    )
+    .await
+}
+
+/// One `GET /api/v2/search/chapters?q=…` as decoded JSON.
+async fn search_chapters(app: &TestApp, token: &str, query: &str) -> serde_json::Value {
+    let response = app
+        .request_headers(
+            "GET",
+            &format!("/api/v2/search/chapters?q={query}"),
+            &[auth_header(token)],
+        )
+        .await;
+    read_json(response).await
+}
+
+#[tokio::test]
+async fn chapter_body_search_finds_words_in_stored_content() {
+    let app = app().await;
+    let (cookie, csrf) = setup(&app, "owner", "pw-12345678").await;
+    let token = bearer_token(&app, &cookie, &csrf).await;
+    let (work_id, source_id) = seed_work(&app, "Body Search Work", Kind::Text).await;
+    seed_chapters(&app, source_id, 2).await;
+
+    let session = session_headers(&cookie, &csrf);
+    let pushed = push(
+        &app,
+        &session,
+        1,
+        "<p>The river walked uphill through the fog.</p>",
+    )
+    .await;
+    assert_eq!(pushed.status(), axum::http::StatusCode::OK);
+    let pushed = push(
+        &app,
+        &session,
+        2,
+        "<p>Nothing about rivers here at all.</p>",
+    )
+    .await;
+    assert_eq!(pushed.status(), axum::http::StatusCode::OK);
+
+    // A body word finds chapter 1 and names the work, the chapter and an
+    // excerpt with the match marked.
+    let body = search_chapters(&app, &token, "uphill").await;
+    let hits = body["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 1, "{body}");
+    assert_eq!(hits[0]["chapter_id"], json!(1));
+    assert_eq!(hits[0]["work_id"], json!(work_id.0));
+    assert_eq!(hits[0]["work_title"], "Body Search Work");
+    assert!(
+        hits[0]["snippet"]
+            .as_str()
+            .expect("snippet")
+            .contains("<b>"),
+        "{body}"
+    );
+
+    // A word both chapters share finds both, newest-ish order by rank.
+    let body = search_chapters(&app, &token, "river").await;
+    assert_eq!(body["hits"].as_array().expect("hits").len(), 2, "{body}");
+
+    // Prefix matching works like the library search.
+    let body = search_chapters(&app, &token, "uphi").await;
+    assert_eq!(body["hits"].as_array().expect("hits").len(), 1, "{body}");
+
+    // An empty query is refused; a nonsense query returns no hits.
+    let empty = app
+        .request_headers("GET", "/api/v2/search/chapters?q=", &[auth_header(&token)])
+        .await;
+    assert_eq!(empty.status(), axum::http::StatusCode::BAD_REQUEST);
+    let body = search_chapters(&app, &token, "xyzzy-not-here").await;
+    assert_eq!(body["hits"].as_array().expect("hits").len(), 0, "{body}");
+
+    // Reindexing replaces the chapter's body: new words win, old ones go.
+    let pushed = push(
+        &app,
+        &session,
+        1,
+        "<p>Rewritten entirely: only mist remains.</p>",
+    )
+    .await;
+    assert_eq!(pushed.status(), axum::http::StatusCode::OK);
+    let search = app
+        .request_headers(
+            "GET",
+            "/api/v2/search/chapters?q=mist",
+            &[auth_header(&token)],
+        )
+        .await;
+    let body = read_json(search).await;
+    assert_eq!(body["hits"].as_array().expect("hits").len(), 1, "{body}");
+    let gone = app
+        .request_headers(
+            "GET",
+            "/api/v2/search/chapters?q=uphill",
+            &[auth_header(&token)],
+        )
+        .await;
+    let body = read_json(gone).await;
+    assert_eq!(body["hits"].as_array().expect("hits").len(), 0, "{body}");
+}

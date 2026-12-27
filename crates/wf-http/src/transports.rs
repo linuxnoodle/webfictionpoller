@@ -31,7 +31,7 @@ const SOLVER_MAX: Duration = Duration::from_secs(60);
 /// reqwest is built with `rustls-no-provider` because the distro aws-lc-sys
 /// bindings on this host lack ML-KEM symbols (`docs/breakdown/08`); it needs a
 /// process-wide default provider.
-pub(crate) fn install_crypto_provider() {
+pub fn install_crypto_provider() {
     static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     DONE.get_or_init(|| {
         if rustls::crypto::CryptoProvider::get_default().is_none() {

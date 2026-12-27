@@ -158,6 +158,22 @@ pub async fn retry_job(
     }
 }
 
+/// `POST /api/v2/admin/jobs/retry-dead` — puts every job that gave up back
+/// in the queue at once (the bulk retry after an outage or a bad deploy).
+pub async fn retry_dead_jobs(State(state): State<Arc<WebState>>) -> Result<Response, ApiError> {
+    let port = state
+        .ports
+        .jobs
+        .clone()
+        .ok_or_else(|| ApiError::port_unavailable("JobControl"))?;
+    let retried = port.retry_dead().await.map_err(ApiError::from)?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "ok": true, "retried": retried })),
+    )
+        .into_response())
+}
+
 /// `POST /api/v2/admin/jobs/{id}/cancel` — withdraws a job that is
 /// waiting. `409` when it is running (left to finish) or finished.
 pub async fn cancel_job(

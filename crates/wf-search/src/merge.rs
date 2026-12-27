@@ -169,7 +169,7 @@ pub(crate) fn titles_nested(a: &str, b: &str) -> bool {
 }
 
 /// Merges hits (already collected from every provider) into cards.
-pub(crate) fn merge_hits(hits: Vec<SearchHit>) -> Vec<SearchCard> {
+pub fn merge_hits(hits: Vec<SearchHit>) -> Vec<SearchCard> {
     let mut hits = hits;
     // Provider arrival order is nondeterministic; the cards must not be.
     hits.sort_by(|a, b| {

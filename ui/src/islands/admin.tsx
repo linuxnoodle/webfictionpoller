@@ -526,6 +526,7 @@ export const adminJobsIsland: IslandFactory = (root, raw) => {
   let cadence = 0;
   /** The job whose request is in flight. */
   const busyJob = signal<string | null>(null);
+  const busyBulk = signal(false);
 
   async function refresh(): Promise<void> {
     try {
@@ -562,6 +563,27 @@ export const adminJobsIsland: IslandFactory = (root, raw) => {
     });
     busyJob.value = null;
     if (result.ok) await refresh();
+  }
+
+  /** Every job the queue gave up on is queued again at once: the owner's
+   * bulk retry after an outage or a bad deploy. */
+  async function retryDead(): Promise<void> {
+    if (busyJob.value !== null || busyBulk.value) return;
+    busyBulk.value = true;
+    const result = await run({
+      attempt: () =>
+        post<{ ok: boolean; retried: number }>(
+          `${data.value.endpoints.actions}/retry-dead`,
+          {},
+        ),
+      okToast: false,
+      errToast: 'The dead letters were not queued again',
+    });
+    busyBulk.value = false;
+    if (result.ok) {
+      toast('ok', `Queued again — ${result.value?.data?.retried ?? 0} job(s)`);
+      await refresh();
+    }
   }
 
   function JobActions({ job }: { job: JobVm }) {
@@ -647,7 +669,14 @@ export const adminJobsIsland: IslandFactory = (root, raw) => {
             </tbody>
           </table>
         </div>
-        <Quiet hint="The queue retries a failing job itself, up to what its attempts say. One it gave up on can be tried again from here, and one still waiting can be withdrawn; a job that is running is left to finish." />
+        <div class="admin-roll__foot">
+          <Quiet hint="The queue retries a failing job itself, up to what its attempts say. One it gave up on can be tried again from here, and one still waiting can be withdrawn; a job that is running is left to finish." />
+          {d.failed > 0 && (
+            <button type="button" class="btn btn--quiet" disabled={busyBulk.value} onClick={() => void retryDead()}>
+              {busyBulk.value ? 'Asking…' : `Retry all dead (${d.failed})`}
+            </button>
+          )}
+        </div>
       </div>
     );
   }

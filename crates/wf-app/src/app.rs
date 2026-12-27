@@ -276,6 +276,7 @@ impl App {
             sync: sync.clone(),
             atsu,
             credentials: Arc::clone(&credentials),
+            pipeline: Arc::clone(&pipeline),
         });
         let router = web.http_router().merge(crate::pages::router(&pages));
         Ok(Self {
@@ -371,6 +372,12 @@ impl App {
             self.sync.clone(),
             stop.child_token(),
         ));
+        let notify = tokio::spawn(notify_dispatcher(
+            self.config.notify.clone(),
+            self.store.clone(),
+            self.sync.bus().clone(),
+            stop.child_token(),
+        ));
 
         let drain = stop.clone();
         let served = wf_web::serve(listener, self.router.clone(), drain.cancelled_owned()).await;
@@ -390,6 +397,9 @@ impl App {
             .map_err(|join| Error::Storage(format!("the housekeeping task panicked: {join}")))?;
         atsu.await.map_err(|join| {
             Error::Storage(format!("the atsu.moe cadence task panicked: {join}"))
+        })?;
+        notify.await.map_err(|join| {
+            Error::Storage(format!("the notification dispatcher panicked: {join}"))
         })?;
         for watch in self.watches {
             watch.shutdown().await;
@@ -417,6 +427,28 @@ async fn housekeeping(sync: Sync, first_secs: u64, interval_secs: u64, token: Ca
             () = token.cancelled() => return,
             () = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
         }
+    }
+}
+
+/// The outbound notification dispatcher: subscribes to the event bus and
+/// posts arrivals and source failures into the configured Matrix room.
+/// Off entirely when not configured; never a fault of the queue.
+fn notify_dispatcher(
+    config: crate::config::Notify,
+    store: Store,
+    bus: wf_sync::EventBus,
+    token: CancellationToken,
+) -> impl Future<Output = ()> + Send {
+    let notify = wf_sync::NotifyConfig {
+        enabled: config.enabled,
+        matrix_url: config.matrix_url,
+        matrix_room: config.matrix_room,
+        matrix_token: config.matrix_token,
+        batch_window_secs: config.batch_window_secs,
+        failure_quiet_secs: config.failure_quiet_secs,
+    };
+    async move {
+        wf_sync::run_notify_dispatcher(notify, store, bus, token).await;
     }
 }
 

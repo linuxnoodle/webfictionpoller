@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::web_json::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -244,7 +244,98 @@ pub(crate) async fn store_content(
         )
         .await
         .map_err(ApiError::from)?;
+    // Index the visible text for body search. Logged, never fatal: the
+    // chapter content is already stored by the time this runs.
+    if let Ok(Some(chapter)) = state.store.chapters().get(chapter_id).await {
+        let work = state
+            .store
+            .sources()
+            .get(chapter.source_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|source| source.work_id);
+        if let Some(work_id) = work {
+            let text = String::from_utf8_lossy(html).into_owned();
+            if let Err(err) = state
+                .store
+                .chapters()
+                .index_body(chapter_id, work_id, &wf_content::text::extract_text(&text))
+                .await
+            {
+                tracing::warn!(chapter = chapter_id.0, error = %err, "chapter body not indexed");
+            }
+        }
+    }
     Ok((blob.key, hash))
+}
+
+/// `GET /api/v2/search/chapters?q=` — full-text search over stored chapter
+/// bodies. SQLite deployments: FTS5 with prefix matching and `snippet()`
+/// excerpts. Postgres deployments: documented fallback — no body index
+/// exists, so the response carries the matched work titles via the work
+/// search instead (`"fallback": "title"`), keeping the contract stable.
+pub async fn search_chapters(
+    State(state): State<Arc<WebState>>,
+    Query(params): Query<SearchParams>,
+) -> Result<Response, ApiError> {
+    let query = params.q.as_deref().unwrap_or_default().trim();
+    if query.is_empty() {
+        return Err(ApiError::invalid_input("missing `q`"));
+    }
+    let limit = params.limit.unwrap_or(20).clamp(1, 100);
+    let hits = state
+        .store
+        .chapters()
+        .search_body(query, limit)
+        .await
+        .map_err(ApiError::from)?;
+    if !hits.is_empty() || state.store.backend_name() == "sqlite" {
+        let items: Vec<serde_json::Value> = hits
+            .into_iter()
+            .map(|hit| {
+                json!({
+                    "chapter_id": hit.chapter_id.0,
+                    "work_id": hit.work_id.0,
+                    "work_title": hit.work_title,
+                    "chapter_title": hit.chapter_title,
+                    "snippet": hit.snippet,
+                })
+            })
+            .collect();
+        return Ok((StatusCode::OK, Json(json!({ "hits": items }))).into_response());
+    }
+    // Postgres fallback: title/author matches in the same shape, with the
+    // body field left out.
+    let works = state
+        .store
+        .works()
+        .search(query, limit)
+        .await
+        .map_err(ApiError::from)?;
+    let items: Vec<serde_json::Value> = works
+        .into_iter()
+        .map(|work| {
+            json!({
+                "work_id": work.id.0,
+                "work_title": work.title,
+                "chapter_title": serde_json::Value::Null,
+                "snippet": serde_json::Value::Null,
+            })
+        })
+        .collect();
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "hits": items, "fallback": "title" })),
+    )
+        .into_response())
+}
+
+/// The `?q=` and `?limit=` of `/api/v2/search/chapters`.
+#[derive(Debug, Default, Deserialize)]
+pub struct SearchParams {
+    pub q: Option<String>,
+    pub limit: Option<i64>,
 }
 
 /// `POST /api/v2/chapters/{id}/read`.

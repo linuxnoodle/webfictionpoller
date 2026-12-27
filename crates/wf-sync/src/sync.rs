@@ -546,6 +546,17 @@ impl Sync {
         Ok(retried)
     }
 
+    /// Puts every dead job back in the queue at once, because the owner
+    /// asked after a long outage. Returns how many came back.
+    pub async fn retry_dead_jobs(&self) -> Result<u64> {
+        let now = Timestamp::now();
+        let retried = self.store().jobs().retry_dead(now).await?;
+        if retried > 0 {
+            self.job_changed(JobId(0), "queued");
+        }
+        Ok(retried)
+    }
+
     /// Withdraws a job that is waiting, because the owner asked. Returns
     /// whether it was waiting; a running job is left to finish, and a
     /// finished one is history and stays.

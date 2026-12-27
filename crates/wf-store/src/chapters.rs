@@ -435,3 +435,134 @@ crate::repo! {
         Ok(())
     }
 }
+
+// --- chapter-body full-text search (backend dialects stay out of the portable core) ---
+
+/// One body-search hit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChapterSearchHit {
+    /// The chapter whose body matched.
+    pub chapter_id: ChapterId,
+    /// The work it belongs to.
+    pub work_id: WorkId,
+    /// The work's title.
+    pub work_title: String,
+    /// The chapter's title.
+    pub chapter_title: String,
+    /// A marked-up excerpt around the first match (`<b>…</b>`, `…` gaps).
+    pub snippet: String,
+}
+
+pub(crate) mod sqlite_chapter_search {
+    use super::*;
+    use crate::support::sqlite::q;
+    use sqlx::Row;
+
+    pub(crate) async fn index_body(
+        pool: &sqlx::SqlitePool,
+        chapter: ChapterId,
+        work: WorkId,
+        text: &str,
+    ) -> Result<()> {
+        // Reindexing replaces the chapter's row; FTS5 keeps one row per
+        // chapter id.
+        q("DELETE FROM chapter_fts WHERE chapter_id = ?")
+            .bind(chapter.0)
+            .execute(pool)
+            .await
+            .map_err(sql_err)?;
+        q("INSERT INTO chapter_fts (chapter_id, work_id, body) VALUES (?, ?, ?)")
+            .bind(chapter.0)
+            .bind(work.0)
+            .bind(text)
+            .execute(pool)
+            .await
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub(crate) async fn search_body(
+        pool: &sqlx::SqlitePool,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<ChapterSearchHit>> {
+        let terms = crate::works::search_terms(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let match_expr = terms
+            .iter()
+            .map(|t| format!("\"{t}\"*"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let rows = sqlx::query(
+            "SELECT f.chapter_id, f.work_id, w.title AS work_title, \
+             COALESCE(c.title, '') AS chapter_title, \
+             snippet(chapter_fts, 2, '<b>', '</b>', '…', 12) AS snippet \
+             FROM chapter_fts f \
+             JOIN chapters c ON c.id = f.chapter_id \
+             JOIN works w ON w.id = f.work_id \
+             WHERE chapter_fts MATCH ? ORDER BY rank LIMIT ?",
+        )
+        .bind(match_expr)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .map_err(sql_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(ChapterSearchHit {
+                chapter_id: ChapterId(row.try_get("chapter_id").map_err(sql_err)?),
+                work_id: WorkId(row.try_get("work_id").map_err(sql_err)?),
+                work_title: row.try_get("work_title").map_err(sql_err)?,
+                chapter_title: row.try_get("chapter_title").map_err(sql_err)?,
+                snippet: row.try_get("snippet").map_err(sql_err)?,
+            });
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) mod pg_chapter_search {
+    use super::*;
+
+    /// Postgres has no FTS5 table: nothing is indexed and the search is
+    /// served by the work title/author search instead (documented
+    /// fallback; `works.search` covers both backends).
+    /// Postgres has no FTS5 table: nothing is indexed and the search is
+    /// served by the work title/author search instead (documented
+    /// fallback; `works.search` covers both backends).
+    pub(crate) fn index_body(_chapter: ChapterId, _work: WorkId, _text: &str) {}
+
+    pub(crate) fn search_body(_query: &str, _limit: i64) -> Vec<ChapterSearchHit> {
+        Vec::new()
+    }
+}
+
+impl crate::Chapters<'_> {
+    /// Indexes one chapter's visible text for body search. Called when
+    /// content is stored; reindexing replaces the chapter's row.
+    pub async fn index_body(&self, chapter: ChapterId, work: WorkId, text: &str) -> Result<()> {
+        match self.0 {
+            crate::Store::Sqlite(pool) => {
+                sqlite_chapter_search::index_body(pool, chapter, work, text).await
+            }
+            crate::Store::Postgres(_) => {
+                pg_chapter_search::index_body(chapter, work, text);
+                Ok(())
+            }
+        }
+    }
+
+    /// Searches stored chapter bodies. SQLite: FTS5 with prefix matching
+    /// and `snippet()` excerpts. Postgres: documented fallback — returns
+    /// no hits; the caller falls back to [`crate::Works::search`].
+    pub async fn search_body(&self, query: &str, limit: i64) -> Result<Vec<ChapterSearchHit>> {
+        match self.0 {
+            crate::Store::Sqlite(pool) => {
+                sqlite_chapter_search::search_body(pool, query, limit).await
+            }
+            crate::Store::Postgres(_) => Ok(pg_chapter_search::search_body(query, limit)),
+        }
+    }
+}

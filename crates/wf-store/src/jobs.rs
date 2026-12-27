@@ -70,6 +70,13 @@ const JOB_RETRY: &str = "UPDATE jobs SET state = 'queued', attempts = 0, run_at 
     last_error = NULL, locked_by = NULL, locked_at = NULL, updated_at = ? \
     WHERE id = ? AND state = 'dead'";
 
+/// Puts every dead job back in the queue at once (the owner's bulk retry
+/// after a long outage or a bad deploy): same fresh attempt per job as
+/// the single retry. Returns how many came back.
+const JOB_RETRY_DEAD: &str = "UPDATE jobs SET state = 'queued', attempts = 0, run_at = ?, \
+    last_error = NULL, locked_by = NULL, locked_at = NULL, updated_at = ? \
+    WHERE state = 'dead'";
+
 /// Withdraws a job that is waiting. A running job is left to finish; a
 /// finished one is history and stays.
 const JOB_CANCEL: &str = "DELETE FROM jobs WHERE id = ? AND state = 'queued'";
@@ -201,6 +208,18 @@ crate::repo! {
             .await
             .map_err(sql_err)?;
         Ok(res.rows_affected() > 0)
+    }
+
+    /// Puts every dead job back in the queue at once, due now. Returns how
+    /// many were brought back.
+    async fn retry_dead(pool: &Pool, now: Timestamp) -> Result<u64> {
+        let res = q(JOB_RETRY_DEAD)
+            .bind(now.as_micros())
+            .bind(now.as_micros())
+            .execute(pool)
+            .await
+            .map_err(sql_err)?;
+        Ok(res.rows_affected())
     }
 
     /// Withdraws a job that is waiting (the owner asked). Returns whether

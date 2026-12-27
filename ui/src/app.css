@@ -628,6 +628,9 @@
   @media (width < 64rem) {
     .btn--sm {
       min-height: 44px;
+      /* Small controls must stay a 44px target on the phone, wide as
+       * well as tall (44px tap targets, PRODUCT.md). */
+      min-width: 44px;
     }
   }
 
@@ -3851,6 +3854,13 @@
 
   .admin-roll {
     padding: 4px 28px 48px;
+  }
+
+  .admin-roll__foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
   }
 
   @media (width < 64rem) {

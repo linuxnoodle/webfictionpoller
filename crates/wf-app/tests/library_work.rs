@@ -886,3 +886,92 @@ async fn dropping_and_restoring_a_work_moves_it_between_the_shelf_and_the_droppe
     let _ = mol;
     close(&app).await;
 }
+
+/// The resume plate leads to the exact chapter the owner stopped in, with
+/// the slash between the reader route and the chapter id in place — a
+/// missing one sent the owner to `/read918`, a 404.
+#[tokio::test]
+async fn the_resume_plate_leads_to_the_exact_chapter() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (app, cookie) = owners_browser(dir.path()).await;
+    let store = &app.store;
+
+    // Prose: a chapter partway through resumes at `/read/<id>`.
+    let text = seed(
+        &app,
+        "Mother of Learning",
+        "nobody103",
+        "royalroad",
+        "21220",
+        Kind::Text,
+        3,
+        1,
+    )
+    .await;
+    let comic = seed(
+        &app,
+        "One Punch Man",
+        "ONE",
+        "mangadex",
+        "a1b2",
+        Kind::Comic,
+        5,
+        2,
+    )
+    .await;
+    let mut sources = Vec::new();
+    for work in [text, comic] {
+        let source = store
+            .sources()
+            .primary_of(&[work])
+            .await
+            .expect("the primary source")[0]
+            .id;
+        let chapter = store
+            .chapters()
+            .list_for_source(source)
+            .await
+            .expect("chapters")
+            .into_iter()
+            .nth(1)
+            .expect("a second chapter");
+        store
+            .progress()
+            .set_position(chapter.id, 0.5, Some("mid"), Timestamp::now())
+            .await
+            .expect("a place");
+        sources.push(source);
+    }
+
+    let (status, _, page) = send(&app, get_as("/library", &cookie)).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let stored = store
+        .chapters()
+        .list_for_source(sources[0])
+        .await
+        .expect("chapters");
+    let text_chapter = stored[1].id;
+    let comic_chapter = store
+        .chapters()
+        .list_for_source(sources[1])
+        .await
+        .expect("chapters")[1]
+        .id;
+    assert!(
+        page.contains(&format!("href=\"/read/{}\"", text_chapter.0)),
+        "prose resume href exact: {page}"
+    );
+    assert!(
+        page.contains(&format!("href=\"/comic/{}\"", comic_chapter.0)),
+        "comic resume href exact: {page}"
+    );
+    assert!(
+        !page.contains(&format!("/read{}", text_chapter.0)),
+        "{page}"
+    );
+    assert!(
+        !page.contains(&format!("/comic{}", comic_chapter.0)),
+        "{page}"
+    );
+    close(&app).await;
+}

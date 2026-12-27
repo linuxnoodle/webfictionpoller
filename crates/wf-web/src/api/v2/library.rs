@@ -391,3 +391,60 @@ pub async fn set_archive_policy(
     )
         .into_response())
 }
+
+/// `POST /api/v2/inbox/read-all` — marks every chapter the inbox currently
+/// shows (unread arrivals of tracked, not-dropped works) read. One event
+/// tells every page to re-read; per-chapter progress events would be one
+/// per row of the whole backlog.
+pub async fn read_all(State(state): State<Arc<WebState>>) -> Result<Response, ApiError> {
+    let mut fetch = wf_store::InboxQuery {
+        unread_only: true,
+        limit: 10_000,
+        ..wf_store::InboxQuery::default()
+    };
+    let mut ids: Vec<wf_core::ids::ChapterId> = Vec::new();
+    loop {
+        let rows = state
+            .store
+            .inbox()
+            .page(&fetch)
+            .await
+            .map_err(ApiError::from)?;
+        if rows.is_empty() {
+            break;
+        }
+        let last = rows[rows.len() - 1].first_seen_at;
+        let last_id = rows[rows.len() - 1].chapter_id;
+        ids.extend(rows.iter().map(|row| row.chapter_id));
+        if usize::try_from(fetch.limit).is_ok_and(|limit| rows.len() < limit) {
+            break;
+        }
+        fetch.cursor = Some(wf_store::KeysetCursor {
+            key: wf_store::KeyVal::Int(last.as_micros()),
+            id: last_id.0,
+        });
+    }
+    let marked = ids.len();
+    if marked > 0 {
+        state
+            .store
+            .progress()
+            .mark_read_many(&ids, common::now())
+            .await
+            .map_err(ApiError::from)?;
+        if let Some(sink) = state.ports.sink.clone() {
+            let event = wf_core::events::Event::new(
+                wf_core::events::EventKind::LibraryChanged,
+                json!({ "reason": "read_all" }),
+            );
+            if let Err(err) = sink.publish(event).await {
+                tracing::debug!(error = %err, "the read-all change was not announced");
+            }
+        }
+    }
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "ok": true, "marked": marked })),
+    )
+        .into_response())
+}
