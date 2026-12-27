@@ -114,6 +114,31 @@ gets. FlareSolverr runs a browser; the server never gives it more than one
 request at a time, and on a host of a few GB the container should have a
 memory limit of its own.
 
+## Backup and restore
+
+`scripts/backup_sqlite.py` checkpoints the WAL, copies the database (and
+`secret.key`) into a dated directory, and proves the copy with
+`PRAGMA integrity_check`. It refuses to run without the key: a backup
+without `secret.key` restores nothing.
+
+```bash
+python3 scripts/backup_sqlite.py --db data/wfp.db --key data/secret.key --out /backups/wfp
+python3 scripts/backup_sqlite.py --verify-only /backups/wfp/20261227-0415   # re-verify a copy
+```
+
+For LXC 110 (or any host), a nightly cron on the app user:
+
+```
+15 4 * * * wfp python3 /opt/webfictionpoller/scripts/backup_sqlite.py \
+    --db /data/wfp.db --key /data/secret.key --out /backups/wfp
+```
+
+Restore: stop the app, copy `wfp.db` (and `secret.key`, if the key is not
+already on the target volume) back into the data directory, start the
+app, then run the binary's own check (`webfictionpoller check --wait 1`)
+and `--verify-only` against the restored copy. Losing `secret.key` loses
+every sealed provider password and cookie, whatever the database says.
+
 ## Notifications (Matrix)
 
 The server can post into a Matrix room — the protocol Conduit on
