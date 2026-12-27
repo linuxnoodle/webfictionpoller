@@ -73,6 +73,10 @@ impl EpubChapter {
 }
 
 /// Reader stylesheet: serif body, sensible margins, images constrained.
+/// The hyphenation block keeps mobile e-readers from splitting words at
+/// line ends, which strands clitics
+/// (`it'` / `s`, `she couldn` / `’t`) — the line-break correction the
+/// text itself handles with U+02BC.
 const STYLESHEET: &str = "body{font-family:serif;margin:1em;line-height:1.6}
 h1,h2{line-height:1.2}
 h1{font-size:1.4em;margin-bottom:0.3em}
@@ -81,6 +85,7 @@ img{max-width:100%;height:auto}
 p{margin:0.5em 0}
 blockquote{margin:0.5em 1em;font-style:italic}
 pre{white-space:pre-wrap}
+body,p,div{-webkit-hyphens:none;-epub-hyphens:none;hyphens:none;word-break:normal;overflow-wrap:break-word}
 ";
 
 /// Builds an EPUB 3 file for `work` with `chapters` in reading order.
@@ -162,16 +167,69 @@ fn embed_images(html: &str, images: &[StoredImage]) -> String {
     out
 }
 
+/// Converts apostrophes in **text nodes only** to the Unicode modifier
+/// letter apostrophe (U+02BC), which e-reader layout engines treat as a
+/// letter: `it\u{2bc}s` cannot be split at the line break the way
+/// `it\u{2019}s` (U+2019) or `it&#39;s` (U+0027 escaped) can. Tags,
+/// attribute values and URLs are left byte-for-byte alone; `<code>` and
+/// `<pre>` content is left alone too (code is not prose). Input is
+/// sanitised HTML: lowercase tags with double-quoted attributes and
+/// entity-escaped text, which makes the quote-aware scan exact.
+#[must_use]
+pub fn clitic_safe(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() + 8);
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    // Depth of open `<code>`/`<pre>` elements whose text is not prose.
+    let mut code_depth: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let closing = html[i..].starts_with("</");
+            let (len, name) = scan_open_tag(html, i);
+            if closing {
+                // `scan_open_tag` names open tags; a close tag's name is
+                // the letters right after the slash.
+                let rest = &html[i + 2..];
+                let name: String = rest
+                    .chars()
+                    .take_while(char::is_ascii_alphanumeric)
+                    .collect();
+                if name == "code" || name == "pre" {
+                    code_depth = code_depth.saturating_sub(1);
+                }
+            } else if name.as_deref() == Some("code") || name.as_deref() == Some("pre") {
+                code_depth += 1;
+            }
+            out.push_str(&html[i..i + len]);
+            i += len;
+        } else if html[i..].starts_with("&#39;") && code_depth == 0 {
+            // The ammonia serialiser's escape of U+0027 in text: a text
+            // node apostrophe (attribute values never reach this branch —
+            // they are inside a tag).
+            out.push('\u{2bc}');
+            i += 5;
+        } else {
+            let ch = html[i..].chars().next().unwrap_or('\u{fffd}');
+            match (code_depth == 0, ch) {
+                (true, '\u{2019}' | '\'') => out.push('\u{2bc}'),
+                _ => out.push(ch),
+            }
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// Full XHTML document for one chapter. Void tags are self-closed so the
 /// document is well-formed XML (strict readers reject `<br>`).
 fn chapter_xhtml(lang: &str, title: &str, body: &str) -> String {
     let body = body.trim();
     let body = if body.is_empty() {
-        "<p>Content not available.</p>"
+        "<p>Content not available.</p>".to_owned()
     } else {
-        body
+        clitic_safe(body)
     };
-    let t = escape_html(title);
+    let t = clitic_safe(&escape_html(title));
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE html>\n\
@@ -190,20 +248,24 @@ fn chapter_xhtml(lang: &str, title: &str, body: &str) -> String {
 
 /// Full XHTML title page: cover image, title, author, description, source.
 fn title_page_xhtml(work: &EpubWork, cover_path: Option<&str>) -> String {
-    let t = escape_html(&work.title);
+    let t = clitic_safe(&escape_html(&work.title));
     let mut body = String::new();
     if let Some(path) = cover_path {
         let _ = writeln!(body, "<div><img src=\"{path}\" alt=\"cover\"/></div>");
     }
     let _ = writeln!(body, "<h1>{t}</h1>");
     if !work.author.is_empty() {
-        let _ = writeln!(body, "<p><em>{}</em></p>", escape_html(&work.author));
+        let _ = writeln!(
+            body,
+            "<p><em>{}</em></p>",
+            clitic_safe(&escape_html(&work.author))
+        );
     }
     if let Some(description) = &work.description {
         for para in description.split("\n\n") {
             let para = para.trim();
             if !para.is_empty() {
-                let _ = writeln!(body, "<p>{}</p>", escape_html(para));
+                let _ = writeln!(body, "<p>{}</p>", clitic_safe(&escape_html(para)));
             }
         }
     }
@@ -575,6 +637,66 @@ mod tests {
         let mut archive = ZipArchive::new(Cursor::new(epub)).unwrap();
         let doc = read_string(&mut archive, "OEBPS/chapter0000.xhtml");
         assert!(doc.contains("Content not available."), "{doc}");
+        assert_well_formed_xml(&doc, "chapter0000.xhtml");
+    }
+
+    #[test]
+    fn clitics_become_letter_apostrophes_in_prose_only() {
+        // Text nodes: both the raw curly and the escaped straight
+        // apostrophe become U+02BC.
+        assert_eq!(
+            clitic_safe("<p>it\u{2019}s and it&#39;s</p>"),
+            "<p>it\u{2bc}s and it\u{2bc}s</p>"
+        );
+        // Attributes and URLs are untouched, byte for byte.
+        assert_eq!(
+            clitic_safe(
+                "<a href=\"https://ex.test/it\u{2019}s?a='x'\" title=\"it\u{2019}s\">here</a>"
+            ),
+            "<a href=\"https://ex.test/it\u{2019}s?a='x'\" title=\"it\u{2019}s\">here</a>"
+        );
+        // Code is not prose.
+        assert_eq!(
+            clitic_safe("<pre>let s = 'raw';</pre><code>it's</code>"),
+            "<pre>let s = 'raw';</pre><code>it's</code>"
+        );
+        // Prose after a closed code block is converted again.
+        assert_eq!(
+            clitic_safe("<code>x'y</code>don\u{2019}t"),
+            "<code>x'y</code>don\u{2bc}t"
+        );
+    }
+
+    #[test]
+    fn the_stylesheet_holds_the_hyphenation_block() {
+        for required in [
+            "-webkit-hyphens:none",
+            "-epub-hyphens:none",
+            "hyphens:none",
+            "word-break:normal",
+            "overflow-wrap:break-word",
+        ] {
+            assert!(STYLESHEET.contains(required), "{required} missing");
+        }
+    }
+
+    #[test]
+    fn built_chapters_carry_clitic_safe_text_and_intact_attributes() {
+        let w = work();
+        let chapter = EpubChapter {
+            title: "The author\u{2019}s note".into(),
+            html: "<p>she couldn\u{2019}t. <a href=\"https://ex.test/a\u{2019}b\" rel=\"noopener noreferrer nofollow ugc\" target=\"_blank\">link</a></p>".into(),
+            images: Vec::new(),
+        };
+        let epub = build_epub(&w, &[chapter]).unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(epub)).unwrap();
+        let doc = read_string(&mut archive, "OEBPS/chapter0000.xhtml");
+        // Prose converted.
+        assert!(doc.contains("she couldn\u{2bc}t"), "{doc}");
+        // Attribute untouched (the URL keeps its U+2019).
+        assert!(doc.contains("href=\"https://ex.test/a\u{2019}b\""), "{doc}");
+        // Title (a text node) converted.
+        assert!(doc.contains("<h2>The author\u{2bc}s note</h2>"), "{doc}");
         assert_well_formed_xml(&doc, "chapter0000.xhtml");
     }
 

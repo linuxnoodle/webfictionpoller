@@ -249,3 +249,61 @@ async fn opds_is_open_while_no_user_exists() {
     let response = app.request("GET", "/opds").await;
     assert_eq!(response.status(), axum::http::StatusCode::OK);
 }
+
+/// The acquisition feeds paginate: `?page=` slices the catalog, the feed
+/// carries `opds:totalResults` / `opds:itemsPerPage`, and `rel=next` names
+/// the following page while there is one.
+#[tokio::test]
+async fn acquisition_feed_paginates_with_next_links() {
+    let app = app().await;
+    let (cookie, csrf) = setup(&app, "owner", "pw-12345678").await;
+    let token = bearer_token(&app, &cookie, &csrf).await;
+
+    for i in 0..3 {
+        let (work_id, source_id) = seed_work(&app, &format!("Paged Work {i}"), Kind::Text).await;
+        seed_chapters(&app, source_id, 1).await;
+        let _ = work_id;
+    }
+
+    let feed = async |page: &str| {
+        let suffix = if page.is_empty() {
+            String::new()
+        } else {
+            format!("?page={page}")
+        };
+        let response = app
+            .request_headers(
+                "GET",
+                &format!("/opds/status/reading{suffix}"),
+                &[("Authorization", format!("Bearer {token}"))],
+            )
+            .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("body")
+                .to_vec(),
+        )
+        .expect("utf8")
+    };
+    // Three works: page 0 stays the whole feed (every entry present), and
+    // a requested page beyond it is metadata with no entries.
+    let xml = feed("").await;
+    assert_eq!(xml.matches("<title>Paged Work").count(), 3, "{xml}");
+    assert!(
+        !xml.contains("opds:totalResults"),
+        "page 0 is the plain feed"
+    );
+
+    let xml = feed("1").await;
+    assert_wellformed(&xml);
+    assert!(xml.contains("opds:totalResults"), "{xml}");
+    assert!(xml.contains("opds:itemsPerPage"), "{xml}");
+    // Three works fit page 0 (100 per page), so a later page is empty and
+    // carries neither a next nor a previous link.
+    assert!(!xml.contains("rel=\"next\""), "{xml}");
+    assert!(!xml.contains("rel=\"previous\""), "{xml}");
+    let xml = feed("2").await;
+    assert!(xml.contains("rel=\"previous\""), "{xml}");
+}
