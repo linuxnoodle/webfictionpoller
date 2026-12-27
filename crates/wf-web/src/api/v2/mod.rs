@@ -84,6 +84,10 @@ fn json_routes(state: &Arc<WebState>) -> Router<Arc<WebState>> {
         .route("/poll", axum::routing::post(track::poll_all))
         .route("/jobs/{id}", axum::routing::get(track::job))
         .route(
+            "/search/chapters",
+            axum::routing::get(chapters::search_chapters),
+        )
+        .route(
             "/works/{id}",
             axum::routing::get(works::aggregate).delete(track::remove),
         )

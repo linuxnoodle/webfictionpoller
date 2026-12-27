@@ -366,6 +366,20 @@ async fn store_text(
             now,
         )
         .await?;
+    // Index the visible text for body search; a failure here is logged and
+    // never fails the chapter (the content is already stored).
+    if let Err(err) = deps
+        .store
+        .chapters()
+        .index_body(
+            chapter.id,
+            source.work_id,
+            &wf_content::text::extract_text(&cleaned.html),
+        )
+        .await
+    {
+        tracing::warn!(chapter = chapter.id.0, error = %err, "chapter body not indexed");
+    }
     emit_ready(deps, chapter, true, None, false).await;
     Ok(blob.key)
 }

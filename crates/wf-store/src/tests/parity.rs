@@ -8,10 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::Store;
 
 /// Tables that exist on exactly one backend by design:
-/// - SQLite: FTS5 shadow/index tables (real names `library_fts%`).
+/// - SQLite: FTS5 shadow/index tables (`library_fts%`, `chapter_fts%`).
 /// - Postgres: none (its extra `search_tsv` column is filtered below).
 fn sqlite_only_table(name: &str) -> bool {
-    name.starts_with("library_fts") || name.starts_with("sqlite_") || name == "_sqlx_migrations"
+    name.starts_with("library_fts")
+        || name.starts_with("chapter_fts")
+        || name.starts_with("sqlite_")
+        || name == "_sqlx_migrations"
 }
 
 async fn sqlite_schema(pool: &sqlx::SqlitePool) -> BTreeMap<String, BTreeSet<String>> {

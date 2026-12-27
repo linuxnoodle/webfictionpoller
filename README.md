@@ -158,7 +158,14 @@ Clients written against the Go app keep working:
   `/openapi.json`. Bearer tokens (`wfp_…`) authenticate; issue one at
   `/api/v1/tokens` or through the Tokens page.
 - **OPDS 1.2** — `/opds` (Basic or bearer auth), with EPUB and CBZ
-  acquisition.
+  acquisition. Acquisition feeds accept `?page=N` (0-based, 100 entries
+  per page; page 0 remains the whole feed) with `opds:totalResults`,
+  `opds:itemsPerPage` and `rel=next`/`rel=previous` links.
+- **Chapter-body search** — `GET /api/v2/search/chapters?q=…` (bearer or
+  session), full-text over the visible text of stored chapter content
+  with `<b>`-marked snippets. SQLite deployments index every stored
+  chapter automatically; Postgres deployments answer with work
+  title/author matches instead (`"fallback": "title"`).
 - **OPML** — import/export on `/api/v2` alongside a versioned JSON backup.
 - **Ops** — `/healthz`, `/readyz`, `/metrics`.
 
