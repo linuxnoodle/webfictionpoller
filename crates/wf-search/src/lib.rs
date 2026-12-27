@@ -30,6 +30,7 @@ pub mod service;
 
 pub use cards::{SearchCard, SourceBadge, TrackBy, TrackedInfo};
 pub use link::{AlternateCandidate, LinkEvidence};
+pub use merge::merge_hits;
 pub use normalise::{author_surname, normalise_title};
 pub use service::{
     ProviderReport, ProviderStatus, SearchBatch, SearchConfig, SearchEvent, SearchRequest,

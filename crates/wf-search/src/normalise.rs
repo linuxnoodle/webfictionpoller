@@ -23,6 +23,11 @@ use unicode_normalization::UnicodeNormalization;
 /// ```
 #[must_use]
 pub fn normalise_title(title: &str) -> String {
+    // ASCII bracket groups ("[LitRPG]", "[Complete]", "[New]") are genre
+    // tags sites bolt onto titles, not words of the title itself: without
+    // stripping them, "Delve [LitRPG]" (Royal Road) and "Delve" (every
+    // other site) never match. Only stripped when a title remains.
+    let title = strip_ascii_bracket_groups(title);
     let mut out = String::with_capacity(title.len());
     let mut at_space = true; // trims leading space
     for c in title.nfkd() {
@@ -44,6 +49,30 @@ pub fn normalise_title(title: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+/// Removes `[…]` groups; keeps the input unchanged when nothing remains
+/// outside the brackets (a title that is only a tag).
+fn strip_ascii_bracket_groups(title: &str) -> String {
+    if !title.contains('[') {
+        return title.to_owned();
+    }
+    let mut out = String::with_capacity(title.len());
+    let mut depth = 0usize;
+    for c in title.chars() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        title.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// Extracts the most surname-like token of an author name, lowercased.
