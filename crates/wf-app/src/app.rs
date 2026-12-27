@@ -276,6 +276,7 @@ impl App {
             sync: sync.clone(),
             atsu,
             credentials: Arc::clone(&credentials),
+            pipeline: Arc::clone(&pipeline),
         });
         let router = web.http_router().merge(crate::pages::router(&pages));
         Ok(Self {

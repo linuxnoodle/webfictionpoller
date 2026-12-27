@@ -3856,6 +3856,13 @@
     padding: 4px 28px 48px;
   }
 
+  .admin-roll__foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
   @media (width < 64rem) {
     .admin-roll {
       padding: 2px 16px 48px;

@@ -87,7 +87,7 @@ async fn admin_page(
     let vms = AdminVms {
         engines: engines_vm(store, registry).await,
         jobs: jobs_vm(store, &pages.web, now).await,
-        storage: storage_vm(store, pages.web.blobs.root(), false).await,
+        storage: storage_vm(&pages, false).await,
         settings: settings_vm(store).await,
         accounts: accounts_vm(store, auth.0.0.user_id()).await,
         providers: providers_vm(store, registry).await,
@@ -131,9 +131,7 @@ async fn admin_section(
     let vm = match section {
         AdminSection::Engines => SectionVm::Engines(engines_vm(store, registry).await),
         AdminSection::Jobs => SectionVm::Jobs(jobs_vm(store, &pages.web, now).await),
-        AdminSection::Storage => {
-            SectionVm::Storage(storage_vm(store, pages.web.blobs.root(), false).await)
-        }
+        AdminSection::Storage => SectionVm::Storage(storage_vm(&pages, false).await),
         AdminSection::Settings => SectionVm::Settings(settings_vm(store).await),
         AdminSection::Accounts => SectionVm::Accounts(accounts_vm(store, auth.0.0.user_id()).await),
         AdminSection::Providers => SectionVm::Providers(providers_vm(store, registry).await),
@@ -186,7 +184,7 @@ async fn jobs_data(State(pages): State<Arc<Pages>>, _auth: SignedIn) -> Response
 }
 
 async fn storage_data(State(pages): State<Arc<Pages>>, _auth: SignedIn) -> Response {
-    let vm = storage_vm(&pages.web.store, pages.web.blobs.root(), true).await;
+    let vm = storage_vm(&pages, true).await;
     json_section(vm)
 }
 
@@ -754,17 +752,64 @@ impl StorageCounted {
     }
 }
 
-fn storage_cache() -> &'static Mutex<Option<StorageCounted>> {
-    static CACHE: OnceLock<Mutex<Option<StorageCounted>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+/// The counted snapshot, keyed by store: one instance has one store, so
+/// production keeps one entry; the integration tests open many, and a
+/// global entry would hand one test's numbers to another.
+fn storage_cache() -> &'static Mutex<std::collections::HashMap<usize, StorageCounted>> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<usize, StorageCounted>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-fn storage_in_flight() -> &'static Mutex<bool> {
-    static IN_FLIGHT: OnceLock<Mutex<bool>> = OnceLock::new();
-    IN_FLIGHT.get_or_init(|| Mutex::new(false))
+/// Whether a count pass is running, per store (same keying as the cache).
+fn storage_in_flight() -> &'static Mutex<std::collections::HashMap<usize, bool>> {
+    static IN_FLIGHT: OnceLock<Mutex<std::collections::HashMap<usize, bool>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-async fn storage_vm(store: &Store, blobs_root: &std::path::Path, start_pass: bool) -> StorageVm {
+/// The cache key of this store (its handle's address, stable per store).
+fn storage_key(store: &Store) -> usize {
+    std::ptr::from_ref(store).addr()
+}
+
+/// The ops figures that need more than the store's own counters: the fetch
+/// pipeline's share of unchanged checks (every 304 is a poll that cost
+/// zero bytes of body) and the database's size on disk.
+async fn ops_figures(figures: &mut Vec<FigureVm>, pages: &Pages) {
+    let fetch = wf_core::fetch::Fetcher::stats(pages.pipeline.as_ref());
+    if fetch.requests > 0 {
+        // F64 is precise to 2^53; fetch counters stay far below.
+        #[allow(clippy::cast_precision_loss)]
+        let requests = fetch.requests as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let modified = fetch.not_modified as f64;
+        let share = modified / requests * 100.0;
+        figures.push(FigureVm {
+            label: "304 share of fetches",
+            value: Some(format!(
+                "{share:.0}% of {} requests",
+                thousands_label(fetch.requests)
+            )),
+        });
+    }
+    figures.push(match pages.web.store.disk_usage().await {
+        Ok(Some(bytes)) => FigureVm {
+            label: "Database size",
+            value: Some(size_label(bytes)),
+        },
+        _ => FigureVm {
+            label: "Database size",
+            value: None,
+        },
+    });
+}
+
+async fn storage_vm(pages: &Pages, start_pass: bool) -> StorageVm {
+    let store = &pages.web.store;
+    let blobs_root = pages.web.blobs.root();
+    // One key per store handle: the counting pass and the page that reads
+    // it must agree on which cache entry the count lands in.
+    let key = storage_key(store);
     let now = now_secs();
     let figures = {
         let totals = store.library().totals().await;
@@ -789,7 +834,8 @@ async fn storage_vm(store: &Store, blobs_root: &std::path::Path, start_pass: boo
             }
         }
     };
-    let counted = snapshot_or_start_counting(store.clone(), blobs_root.to_path_buf(), start_pass);
+    let counted =
+        snapshot_or_start_counting(store.clone(), key, blobs_root.to_path_buf(), start_pass);
     let mut figures = figures;
     figures.push(match counted.as_ref().local_copies {
         Some(n) => FigureVm {
@@ -821,6 +867,8 @@ async fn storage_vm(store: &Store, blobs_root: &std::path::Path, start_pass: boo
             value: None,
         },
     });
+    ops_figures(&mut figures, pages).await;
+
     let blobs = BlobsVm {
         size: counted.as_ref().blob_bytes.map(size_label),
         files: counted.as_ref().blob_files.map(thousands_label),
@@ -852,43 +900,57 @@ fn thousands_label(n: u64) -> String {
 #[allow(clippy::unused_async)] // symmetric with the awaiting callers' shape
 fn snapshot_or_start_counting(
     store: Store,
+    key: usize,
     blobs_root: std::path::PathBuf,
     start_pass: bool,
 ) -> Arc<StorageCounted> {
     let mut in_flight = storage_in_flight().lock().ok();
-    let cached = storage_cache().lock().ok().and_then(|guard| guard.clone());
+    let is_running =
+        |in_flight: &Option<std::sync::MutexGuard<'_, std::collections::HashMap<usize, bool>>>| {
+            in_flight
+                .as_ref()
+                .and_then(|guard| guard.get(&key).copied())
+                .unwrap_or(false)
+        };
+    let mark_running = |in_flight: &mut Option<
+        std::sync::MutexGuard<'_, std::collections::HashMap<usize, bool>>,
+    >| {
+        if let Some(guard) = in_flight.as_mut() {
+            guard.insert(key, true);
+        }
+    };
+    let cached = storage_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&key).cloned());
     if let Some(counted) = cached {
         if counted.at.elapsed() < STORAGE_TTL {
             return Arc::new(counted);
         }
         // Stale but on file: it answers while a new pass runs.
-        if start_pass && in_flight.as_mut().is_some_and(|flag| !**flag) {
-            if let Some(flag) = in_flight.as_mut() {
-                **flag = true;
-            }
-            start_counting(store, blobs_root);
+        if start_pass && !is_running(&in_flight) {
+            mark_running(&mut in_flight);
+            start_counting(store, key, blobs_root);
         }
         return Arc::new(counted);
     }
     // Nothing counted yet: the first pass starts now (unless a page render
     // asked, in which case only the island's fetch starts it).
-    if start_pass && in_flight.as_mut().is_some_and(|flag| !**flag) {
-        if let Some(flag) = in_flight.as_mut() {
-            **flag = true;
-        }
-        start_counting(store, blobs_root);
+    if start_pass && !is_running(&in_flight) {
+        mark_running(&mut in_flight);
+        start_counting(store, key, blobs_root);
     }
     Arc::new(StorageCounted::empty())
 }
 
-fn start_counting(store: Store, blobs_root: std::path::PathBuf) {
+fn start_counting(store: Store, key: usize, blobs_root: std::path::PathBuf) {
     tokio::spawn(async move {
         let counted = count_storage(&store, &blobs_root).await;
         if let Ok(mut guard) = storage_cache().lock() {
-            *guard = Some(counted);
+            guard.insert(key, counted);
         }
         if let Ok(mut flag) = storage_in_flight().lock() {
-            *flag = false;
+            flag.insert(key, false);
         }
     });
 }

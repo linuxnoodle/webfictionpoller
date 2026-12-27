@@ -158,6 +158,10 @@ impl JobControl for Queue {
         self.sync.retry_job(id).await
     }
 
+    async fn retry_dead(&self) -> Result<u64> {
+        self.sync.retry_dead_jobs().await
+    }
+
     async fn cancel(&self, id: JobId) -> Result<bool> {
         self.sync.cancel_job(id).await
     }

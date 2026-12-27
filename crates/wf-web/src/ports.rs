@@ -233,6 +233,15 @@ pub trait JobControl: Send + Sync + 'static {
         ))
     }
 
+    /// Puts every dead job back in the queue at once, because the owner
+    /// asked (bulk retry after an outage). Returns how many came back. A
+    /// queue that cannot says so with an error.
+    async fn retry_dead(&self) -> Result<u64> {
+        Err(Error::InvalidInput(
+            "this queue cannot put jobs back".into(),
+        ))
+    }
+
     /// Withdraws a job that is waiting, because the owner asked. `false`
     /// when it is not waiting. A queue that cannot says so with an error.
     async fn cancel(&self, _id: JobId) -> Result<bool> {
